@@ -1,0 +1,27 @@
+# Android / Gradle
+android/.gradle/
+android/.kotlin/
+android/local.properties
+android/build/
+android/app/build/
+android/captures/
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Zepp OS
+watch/dist/
+watch/node_modules/
+*.zab
+*.zpk
+
+# Local release staging (upload to GitHub Releases instead of git)
+release/
+
+# Python / OS / IDE
+__pycache__/
+*.pyc
+.DS_Store
+.idea/
+.vscode/
