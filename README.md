@@ -24,7 +24,11 @@
 
 ## Установка
 
-Готовые файлы выкладываются во вкладке **Releases** (`ExamElfSyncPlus-v1.0.0.apk` и `ExamElfPlus-watch-v1.0.0.zpk`).
+Готовые файлы: **[GitHub Releases (v1.0.0)](https://github.com/Rav1L0/ExamElf-Plus/releases/tag/v1.0.0)**
+
+- Android: [`ExamElfSyncPlus-v1.0.0.apk`](https://github.com/Rav1L0/ExamElf-Plus/releases/download/v1.0.0/ExamElfSyncPlus-v1.0.0.apk) (~1.3 МБ)
+- Часы (Zepp OS 1.0): [`ExamElfPlus-watch-v1.0.0.zpk`](https://github.com/Rav1L0/ExamElf-Plus/releases/download/v1.0.0/ExamElfPlus-watch-v1.0.0.zpk) (~28 КБ)
+- Исходный ZAB-бандл: [`ExamElfPlus-watch-v1.0.0.zab`](https://github.com/Rav1L0/ExamElf-Plus/releases/download/v1.0.0/ExamElfPlus-watch-v1.0.0.zab) (~52 КБ)
 
 ### 1. Телефон (Android)
 1. Скачайте и установите `ExamElfSyncPlus-v1.0.0.apk`.
@@ -34,7 +38,11 @@
 > Для работы `app-side` (онлайн-запросы к `127.0.0.1:8081`) требуется **Zepp** с включённым **Developer Mode** (в Zepp Life / Mi Fitness `app-side` не работает).
 
 1. В **Zepp**: `Профиль → [часы] → Настройки разработчика → Сканировать QR`.
-2. Отсканируйте QR-код со ссылкой `zpkd1://...` на `ExamElfPlus-watch-v1.0.0.zpk` из GitHub Releases (**Zepp требует HTTPS**, обычный HTTP не примет).
+2. Отсканируйте этот QR-код (ссылка `zpkd1://github.com/Rav1L0/ExamElf-Plus/releases/download/v1.0.0/ExamElfPlus-watch-v1.0.0.zpk`):
+
+![QR-код для установки ExamElf+ v1.0.0](docs/qr-v1.0.0.png)
+
+> **Примечание:** Zepp требует HTTPS (обычный HTTP не принимает). Если ваша версия Zepp не проходит по 302-редиректу GitHub, скачайте `.zpk` из Releases и раздайте его с любой прямой HTTPS-ссылки (заменив `https://` на `zpkd1://` в QR-коде).
 
 ## Формат пакета для массового импорта
 
