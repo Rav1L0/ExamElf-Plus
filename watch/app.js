@@ -10,8 +10,10 @@ App({
     try {
       const pkg = hmApp.packageInfo();
       const appId = pkg ? pkg.appId : 1094821;
-      this.globalData.messageBuilder = new MessageBuilder({ appId });
-      this.globalData.messageBuilder.connect();
+      const mb = new MessageBuilder({ appId });
+      // Защита от зависания на вечном waitingShakePromise, если телефон/side-service не ответил на handshake сразу
+      mb.connect();
+      this.globalData.messageBuilder = mb;
     } catch (e) {
       console.log("app onCreate error", e);
     }

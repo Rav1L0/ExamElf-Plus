@@ -109,8 +109,10 @@ class Session extends EventBus {
     this.finishChunk.payloadLength = this.finishChunk.payload.byteLength
 
     if (this.finishChunk.totalLength !== this.finishChunk.payloadLength) {
-      // logger.error('receive full data length error, expect %d but %d', this.finishChunk.payloadLength, this.finishChunk.payload.byteLength)
-      this.emit('error', Error(`receive full data length error, expect ${this.finishChunk.payloadLength} but ${this.finishChunk.payload.byteLength}`))
+      // logger.error('receive full data length error, expect %d but %d', this.finishChunk.payloadLength, this.finishChunk.totalLength)
+      const msg = `receive full data length error, expect ${this.finishChunk.totalLength} but ${this.finishChunk.payloadLength}`
+      this.releaseBuf()
+      this.emit('error', Error(msg))
       return
     }
 
@@ -175,8 +177,9 @@ export class MessageBuilder extends EventBus {
     this.appDevicePort = appDevicePort
     this.appSidePort = appSidePort
     this.sendMsg = this.getSafeSend()
-    this.chunkSize = 2000
+    this.chunkSize = 1500
     this.tempBuf = null
+    this.shakeDone = false
     this.shakeTask = Deferred()
     this.waitingShakePromise = this.shakeTask.promise
     this.sessionMgr = new SessionMgr()
@@ -231,6 +234,7 @@ export class MessageBuilder extends EventBus {
         this.onMessage(message)
       })
 
+    this.shakeDone = true
     this.waitingShakePromise = Promise.resolve()
     cb && cb(this)
   }
@@ -451,14 +455,15 @@ export class MessageBuilder extends EventBus {
         break
       }
 
-      dataBin.copy(_buf, headerSize, offset, offset + dataSize)
+      const chunkBuf = Buffer.alloc(headerSize + dataSize)
+      dataBin.copy(chunkBuf, headerSize, offset, offset + dataSize)
       offset += dataSize
 
       this.sendDataWithSession({
         traceId,
         spanId: spanId,
         seqId: genSeqId(),
-        payload: _buf,
+        payload: chunkBuf,
         type,
         opCode: MessagePayloadOpCode.Continued,
         totalLength: userDataLength,
@@ -718,20 +723,27 @@ export class MessageBuilder extends EventBus {
     // logger.debug('receive data=>', JSON.stringify(data))
     if (data.flag === MessageFlag.App && data.type === MessageType.Shake) {
       this.appSidePort = data.port2
+      this.shakeDone = true
       // logger.debug('appSidePort=>', data.port2)
       this.shakeTask.resolve()
     } else if (
       data.flag === MessageFlag.App &&
       data.type === MessageType.Data &&
-      data.port2 === this.appSidePort
+      (data.port2 === this.appSidePort || (data.port2 !== 0 && this.shakeDone))
     ) {
+      if (data.port2 !== this.appSidePort) {
+        this.appSidePort = data.port2
+      }
       this.emit('message', data.payload)
       this.emit('read', data)
     } else if (
       data.flag === MessageFlag.App &&
       data.type === MessageType.DataWithSystemTool &&
-      data.port2 === this.appSidePort
+      (data.port2 === this.appSidePort || (data.port2 !== 0 && this.shakeDone))
     ) {
+      if (data.port2 !== this.appSidePort) {
+        this.appSidePort = data.port2
+      }
       this.emit('message', data.payload)
       this.emit('read', data)
     } else if (
@@ -788,48 +800,90 @@ export class MessageBuilder extends EventBus {
       const defer = Deferred()
       opts = Object.assign(defaultOpts, opts)
 
-      const error = (error) => {
-        this.off('error', error)
-        defer.reject(error)
+      let timerId = null
+      let hasReturned = false
+
+      const cleanup = () => {
+        if (timerId !== null) {
+          clearTimeout(timerId)
+          timerId = null
+        }
+        this.off('response', transact)
+        this.off('error', onError)
+      }
+
+      const onError = (err) => {
+        if (hasReturned) return
+        hasReturned = true
+        cleanup()
+        defer.reject(err)
       }
 
       const transact = ({ traceId, payload }) => {
-        // logger.debug('traceId=>%d payload=>%s', traceId, payload.toString('hex'))
         if (traceId === requestId) {
-          const resultJson = this.buf2Json(payload)
-          // logger.debug('request id=>%d payload=>%j', requestId, data)
-          // logger.debug('response id=>%d payload=>%j', requestId, resultJson)
-
-          this.off('response', transact)
-          this.off('error', error)
-          defer.resolve(resultJson)
+          if (hasReturned) return
+          hasReturned = true
+          cleanup()
+          try {
+            const resultJson = this.buf2Json(payload)
+            defer.resolve(resultJson)
+          } catch (e) {
+            defer.reject(e)
+          }
         }
       }
 
       this.on('response', transact)
-      this.on('error', error)
-      this.sendJson({ requestId, json: data, type: MessagePayloadType.Request })
+      this.on('error', onError)
 
-      let hasReturned = false
+      try {
+        this.sendJson({ requestId, json: data, type: MessagePayloadType.Request })
+      } catch (sendErr) {
+        hasReturned = true
+        cleanup()
+        return Promise.reject(sendErr)
+      }
 
-      return Promise.race([
-        timeout(opts.timeout, (resolve, reject) => {
-          if (hasReturned) {
-            return resolve()
-          }
+      timerId = setTimeout(() => {
+        timerId = null
+        if (hasReturned) return
+        hasReturned = true
+        cleanup()
+        // Чистим незавершённую сессию ответа, чтобы не копить мусор в RAM часов
+        const stale = this.sessionMgr.getById(requestId, MessagePayloadType.Response)
+        if (stale) this.sessionMgr.destroy(stale)
+        defer.reject(Error(`Timed out in ${opts.timeout}ms.`))
+      }, opts.timeout)
 
-          // logger.error(`request timeout in ${opts.timeout}ms error=> %d data=> %j`, requestId, data)
-          this.off('response', transact)
-
-          reject(Error(`Timed out in ${opts.timeout}ms.`))
-        }),
-        defer.promise.finally(() => {
-          hasReturned = true
-        }),
-      ])
+      return defer.promise
     }
 
-    return this.waitingShakePromise.then(_request)
+    const waitMs = opts && opts.timeout ? opts.timeout : 10000
+    if (this.shakeDone) {
+      return _request()
+    }
+    // Повторяем handshake и не висим вечно, если ответ Shake потерялся.
+    this.sendShake()
+    return new Promise((resolve, reject) => {
+      let settled = false
+      const handshakeTimer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        if (this.shakeDone) {
+          resolve()
+        } else {
+          this.sendShake()
+          reject(Error('Нет ответа от Zepp (handshake)'))
+        }
+      }, Math.min(waitMs, 4500))
+
+      this.waitingShakePromise.then(() => {
+        if (settled) return
+        settled = true
+        clearTimeout(handshakeTimer)
+        resolve()
+      })
+    }).then(_request)
   }
 
   requestCb(data, opts, cb) {

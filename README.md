@@ -24,14 +24,14 @@
 
 ## Установка
 
-Готовые файлы: **[GitHub Releases (v1.0.0)](https://github.com/Rav1L0/ExamElf-Plus/releases/tag/v1.0.0)**
+Готовые файлы: **[GitHub Releases (v1.1.0)](https://github.com/Rav1L0/ExamElf-Plus/releases/tag/v1.1.0)**
 
-- Android: [`ExamElfSyncPlus-v1.0.0.apk`](https://github.com/Rav1L0/ExamElf-Plus/releases/download/v1.0.0/ExamElfSyncPlus-v1.0.0.apk) (~1.3 МБ)
-- Часы (Zepp OS 1.0): [`ExamElfPlus-watch-v1.0.0.zpk`](https://github.com/Rav1L0/ExamElf-Plus/releases/download/v1.0.0/ExamElfPlus-watch-v1.0.0.zpk) (~28 КБ)
-- Исходный ZAB-бандл: [`ExamElfPlus-watch-v1.0.0.zab`](https://github.com/Rav1L0/ExamElf-Plus/releases/download/v1.0.0/ExamElfPlus-watch-v1.0.0.zab) (~52 КБ)
+- Android: [`ExamElfSyncPlus-v1.1.0.apk`](https://github.com/Rav1L0/ExamElf-Plus/releases/download/v1.1.0/ExamElfSyncPlus-v1.1.0.apk) (~1.3 МБ)
+- Часы (Zepp OS 1.0): [`ExamElfPlus-watch-v1.1.0.zpk`](https://github.com/Rav1L0/ExamElf-Plus/releases/download/v1.1.0/ExamElfPlus-watch-v1.1.0.zpk) (~31 КБ)
+- Исходный ZAB-бандл: [`ExamElfPlus-watch-v1.1.0.zab`](https://github.com/Rav1L0/ExamElf-Plus/releases/download/v1.1.0/ExamElfPlus-watch-v1.1.0.zab) (~67 КБ)
 
 ### 1. Телефон (Android)
-1. Скачайте и установите `ExamElfSyncPlus-v1.0.0.apk`.
+1. Скачайте и установите `ExamElfSyncPlus-v1.1.0.apk`.
 2. Если установлен старый `ExamElf Sync`, не включайте серверы в обоих приложениях одновременно (порты `8080`/`8081`).
 
 ### 2. Часы (нужен Zepp с режимом разработчика)
@@ -39,11 +39,25 @@
 
 1. В **Zepp**: `Профиль → [часы] → Настройки разработчика → Сканировать QR`.
 2. Отсканируйте этот QR-код (прямая HTTPS-ссылка через GitHub Pages, без редиректа):
-   `zpkd1://rav1l0.github.io/ExamElf-Plus/ExamElfPlus-watch-v1.0.0.zpk`
+   `zpkd1://rav1l0.github.io/ExamElf-Plus/ExamElfPlus-watch-v1.1.0.zpk`
 
-![QR-код для установки ExamElf+ v1.0.0](docs/qr-v1.0.0.png)
+![QR-код для установки ExamElf+ v1.1.0](docs/qr-v1.1.0.png)
 
 > **Примечание:** Zepp требует прямую HTTPS-ссылку (`200 OK` без редиректов) — поэтому `.zpk` дополнительно раздаётся через GitHub Pages.
+
+## Что исправлено в v1.1.0
+
+- **Убран баг со старым содержимым первых вкладок после замены пакета:**
+  - Кэш на часах больше не привязан к индексу (`ee_n_0.txt`, `ee_n_1.txt`, ...). Теперь каждая вкладка хранится по хэшу названия + проверяются точное совпадение `title`, длина и серверный `hash`.
+  - Старые файлы кэша от `v1.0.0` автоматически удаляются при первом запуске.
+  - В Android-сервере добавлены `/manifest` (версия списка + SHA-1 хэш каждой вкладки) и `/health`, а запись файлов стала атомарной (через `.tmp` + `rename`).
+- **Устранена бесконечная загрузка вкладки:**
+  - В `shared/message.js` добавлены таймаут и повторный handshake (раньше `waitingShakePromise` мог зависнуть навсегда без старта таймера), очистка слушателей/сессий при таймауте и защита от перезаписи буфера при отправке нескольких чанков.
+  - В `app-side/index.js` добавлен жёсткий таймаут HTTP-запроса (`8 с`) и отключение бессмысленных ретраев для `400/404`.
+  - В `pages/index.js`, `pages/note.js`, `pages/settings.js` исправлен сброс `this.state` в `onInit()` и добавлен `activeLoadId`, чтобы поздний ответ от предыдущей вкладки не перезаписывал новую.
+  - Добавлена **пагинация списка вкладок по 12 штук** (на 80 вкладках интерфейс стал намного быстрее и легче по памяти).
+  - На сервере Android включён `SO_REUSEADDR`, увеличены таймауты сокета (`15 с`), добавлены `Cache-Control: no-store` и обработка исключений.
+- **Автотесты:** добавлены `android/app/src/test/.../NoteStoreTest.kt` (JUnit, 4/4) и `watch/tests/run_tests.mjs` (Node.js, 10/10).
 
 ## Формат пакета для массового импорта
 

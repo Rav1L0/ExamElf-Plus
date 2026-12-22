@@ -15,6 +15,7 @@ Page({
   },
 
   onInit() {
+    this.state.widgets = [];
     this.state.settings = loadSettings();
     applyScreenKeep(this.state.settings.keepScreenOn);
   },

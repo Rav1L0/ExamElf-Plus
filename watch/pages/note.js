@@ -1,9 +1,10 @@
 import {
   CONTRAST_COLORS,
   applyScreenKeep,
-  loadNoteContent,
+  loadNoteRecord,
+  loadOfflineNote,
   loadSettings,
-  saveNoteContent,
+  saveNoteRecord,
 } from "../utils/storage";
 
 const { messageBuilder } = getApp()._options.globalData;
@@ -34,8 +35,8 @@ function requestPartWithRetry(name, part, retries = 2) {
 
 Page({
   state: {
-    index: 0,
     title: "",
+    expectedHash: "",
     fromOffline: false,
     content: "",
     loading: false,
@@ -43,37 +44,59 @@ Page({
     progressText: "",
     settings: null,
     widgets: [],
+    progressWidget: null,
     destroyed: false,
+    activeLoadId: 0,
   },
 
   onInit(params) {
+    this.state.destroyed = false;
+    this.state.loading = false;
+    this.state.errorText = "";
+    this.state.progressText = "";
+    this.state.content = "";
+    this.state.widgets = [];
+    this.state.progressWidget = null;
+    this.state.activeLoadId = (this.state.activeLoadId || 0) + 1;
     this.state.settings = loadSettings();
     applyScreenKeep(this.state.settings.keepScreenOn);
     try {
       const parsed = JSON.parse(params || "{}");
-      this.state.index = parsed.index;
-      this.state.title = parsed.title || "";
+      this.state.title = String(parsed.title || "");
+      this.state.expectedHash = String(parsed.hash || "");
       this.state.fromOffline = !!parsed.fromOffline;
     } catch (e) {
       this.state.title = "";
+      this.state.expectedHash = "";
+      this.state.fromOffline = false;
     }
   },
 
   build() {
-    const cached = loadNoteContent(this.state.index);
+    if (this.state.fromOffline) {
+      const off = loadOfflineNote();
+      if (off) {
+        this.state.title = off.title || this.state.title;
+        this.state.content = off.content;
+      } else {
+        this.state.errorText = "Нет текста";
+      }
+      this.render();
+      return;
+    }
+
+    const cached = loadNoteRecord(this.state.title, this.state.expectedHash);
     if (cached !== null) {
-      this.state.content = cached;
+      this.state.content = cached.content;
       this.render();
-    } else if (!this.state.fromOffline) {
-      this.fetchAllParts();
     } else {
-      this.state.errorText = "Нет текста";
-      this.render();
+      this.fetchAllParts();
     }
   },
 
   onDestroy() {
     this.state.destroyed = true;
+    this.state.activeLoadId++;
     applyScreenKeep(false);
   },
 
@@ -84,6 +107,7 @@ Page({
       } catch (e) {}
     }
     this.state.widgets = [];
+    this.state.progressWidget = null;
   },
 
   addWidget(type, props) {
@@ -93,35 +117,51 @@ Page({
   },
 
   fetchAllParts() {
-    if (this.state.loading) return;
+    const loadId = ++this.state.activeLoadId;
     this.state.loading = true;
     this.state.errorText = "";
     this.state.progressText = "Загрузка части 1...";
     this.render();
 
     const parts = [];
+    let resolvedHash = this.state.expectedHash;
+
     const loadNext = (partNum) => {
-      if (this.state.destroyed) return;
+      if (this.state.destroyed || loadId !== this.state.activeLoadId) return;
       requestPartWithRetry(this.state.title, partNum, 2)
         .then((res) => {
-          if (this.state.destroyed) return;
+          if (this.state.destroyed || loadId !== this.state.activeLoadId) return;
+          if (res.title && res.title !== this.state.title) {
+            throw new Error("Несовпадение названия вкладки");
+          }
+          if (res.hash) resolvedHash = String(res.hash);
           parts.push(res.content || "");
-          const total = res.total_parts || 1;
+          const total = Math.max(1, Number(res.total_parts) || 1);
           if (partNum < total) {
-            this.state.progressText = `Загрузка ${partNum + 1}/${total}...`;
-            this.render();
+            const txt = `Загрузка ${partNum + 1}/${total}...`;
+            this.state.progressText = txt;
+            if (this.state.progressWidget) {
+              try {
+                this.state.progressWidget.setProperty(hmUI.prop.TEXT, txt);
+              } catch (e) {
+                this.render();
+              }
+            } else {
+              this.render();
+            }
             loadNext(partNum + 1);
           } else {
             const full = parts.join("");
             this.state.content = full;
+            this.state.expectedHash = resolvedHash;
             this.state.loading = false;
             this.state.progressText = "";
-            saveNoteContent(this.state.index, full);
+            saveNoteRecord(this.state.title, full, resolvedHash);
             this.render();
           }
         })
         .catch((err) => {
-          if (this.state.destroyed) return;
+          if (this.state.destroyed || loadId !== this.state.activeLoadId) return;
           this.state.loading = false;
           this.state.progressText = "";
           this.state.errorText = err && err.message ? String(err.message) : "Нет связи";
@@ -190,7 +230,7 @@ Page({
     y += titleH + 8;
 
     if (this.state.loading) {
-      this.addWidget(hmUI.widget.TEXT, {
+      this.state.progressWidget = this.addWidget(hmUI.widget.TEXT, {
         x: 10,
         y: y + 20,
         w: DEVICE_WIDTH - 20,

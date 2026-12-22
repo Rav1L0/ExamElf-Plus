@@ -9,6 +9,7 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.OutputStream
+import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -18,6 +19,7 @@ data class NoteMeta(
     val charCount: Int,
     val partCount: Int,
     val updatedAt: Long,
+    val hash: String = "",
 )
 
 data class NoteData(
@@ -83,46 +85,77 @@ class AppSettings(context: Context) {
     }
 }
 
-class NoteRepository(private val context: Context) {
-    private val dir: File get() = context.filesDir
-
-    fun sanitizeTitle(raw: String): String {
-        val cleaned = raw
-            .trim()
-            .removeSuffix(".txt")
-            .replace(Regex("[/\\\\:*?\"<>|\\r\\n\\t]+"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-            .trimEnd('.')
-        return cleaned.take(120)
+internal fun shortHash(text: String): String {
+    val digest = MessageDigest.getInstance("SHA-1").digest(text.toByteArray(Charsets.UTF_8))
+    val hex = StringBuilder(12)
+    for (i in 0 until 6) {
+        val v = digest[i].toInt() and 0xff
+        hex.append("0123456789abcdef"[v ushr 4])
+        hex.append("0123456789abcdef"[v and 0x0f])
     }
+    return hex.toString()
+}
 
-    fun listTitles(sorted: Boolean = true): List<String> {
+internal fun sanitizeNoteTitle(raw: String): String {
+    val trimmed = raw.trim()
+    val noExt = if (trimmed.endsWith(".txt", ignoreCase = true)) {
+        trimmed.dropLast(4)
+    } else {
+        trimmed
+    }
+    val cleaned = noExt
+        .replace(Regex("[/\\\\:*?\"<>|\\r\\n\\t]+"), " ")
+        .replace(Regex("\\s+"), " ")
+        .trim { it.isWhitespace() || it == '.' }
+    return cleaned.take(120)
+}
+
+internal fun atomicWriteText(target: File, content: String) {
+    val parent = target.parentFile
+    if (parent != null && !parent.exists()) {
+        parent.mkdirs()
+    }
+    val tmp = File(parent, ".${target.name}.tmp")
+    tmp.writeText(content, Charsets.UTF_8)
+    if (!tmp.renameTo(target)) {
+        target.writeText(content, Charsets.UTF_8)
+        tmp.delete()
+    }
+}
+
+class NoteStore(private val dir: File) {
+    private val lock = Any()
+
+    fun sanitizeTitle(raw: String): String = sanitizeNoteTitle(raw)
+
+    fun listTitles(sorted: Boolean = true): List<String> = synchronized(lock) {
         val titles = (dir.listFiles() ?: emptyArray())
             .asSequence()
-            .filter { it.isFile && it.extension.equals("txt", ignoreCase = true) }
+            .filter { it.isFile && it.extension.equals("txt", ignoreCase = true) && !it.name.startsWith(".") }
             .map { it.nameWithoutExtension }
             .toList()
-        return if (sorted) titles.sortedWith(NaturalOrderComparator) else titles
+        if (sorted) titles.sortedWith(NaturalOrderComparator) else titles
     }
 
-    fun listNotes(chunkSize: Int, sorted: Boolean = true): List<NoteMeta> {
+    fun listNotes(chunkSize: Int, sorted: Boolean = true): List<NoteMeta> = synchronized(lock) {
         val safeChunk = chunkSize.coerceAtLeast(1)
         val files = (dir.listFiles() ?: emptyArray())
-            .filter { it.isFile && it.extension.equals("txt", ignoreCase = true) }
+            .filter { it.isFile && it.extension.equals("txt", ignoreCase = true) && !it.name.startsWith(".") }
         val ordered = if (sorted) {
             files.sortedWith { a, b -> NaturalOrderComparator.compare(a.nameWithoutExtension, b.nameWithoutExtension) }
         } else {
             files
         }
-        return ordered.map { file ->
-            val len = runCatching { file.readText(Charsets.UTF_8).length }.getOrDefault(0)
+        ordered.map { file ->
+            val content = runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("")
+            val len = content.length
             val parts = if (len == 0) 1 else (len + safeChunk - 1) / safeChunk
             NoteMeta(
                 title = file.nameWithoutExtension,
                 charCount = len,
                 partCount = parts,
                 updatedAt = file.lastModified(),
+                hash = shortHash("${file.nameWithoutExtension}\u0000$content"),
             )
         }
     }
@@ -138,43 +171,107 @@ class NoteRepository(private val context: Context) {
         return file
     }
 
-    fun readNote(title: String): NoteData? {
+    fun readNote(title: String): NoteData? = synchronized(lock) {
         val file = getFile(title) ?: return null
         if (!file.exists() || !file.isFile) return null
-        return NoteData(
+        NoteData(
             title = file.nameWithoutExtension,
             content = file.readText(Charsets.UTF_8),
         )
     }
 
-    fun saveNote(oldTitle: String?, rawTitle: String, content: String): Result<String> {
+    fun saveNote(oldTitle: String?, rawTitle: String, content: String): Result<String> = synchronized(lock) {
         val cleanTitle = sanitizeTitle(rawTitle)
         if (cleanTitle.isEmpty()) {
-            return Result.failure(IllegalArgumentException("Название вкладки не может быть пустым"))
+            return@synchronized Result.failure(IllegalArgumentException("Название вкладки не может быть пустым"))
         }
         val target = getFile(cleanTitle)
-            ?: return Result.failure(IllegalArgumentException("Недопустимое название вкладки"))
+            ?: return@synchronized Result.failure(IllegalArgumentException("Недопустимое название вкладки"))
         if (oldTitle != null && oldTitle != cleanTitle) {
             getFile(oldTitle)?.let { if (it.exists()) it.delete() }
         }
-        target.writeText(content.replace("\r\n", "\n"), Charsets.UTF_8)
-        return Result.success(cleanTitle)
+        atomicWriteText(target, content.replace("\r\n", "\n"))
+        Result.success(cleanTitle)
     }
 
-    fun deleteNote(title: String): Boolean {
-        val file = getFile(title) ?: return false
-        return if (file.exists()) file.delete() else false
+    fun replaceAll(entries: Map<String, String>): Int = synchronized(lock) {
+        clearAllUnlocked()
+        var saved = 0
+        entries.forEach { (title, content) ->
+            val clean = sanitizeTitle(title)
+            val target = getFile(clean)
+            if (clean.isNotEmpty() && target != null) {
+                atomicWriteText(target, content.replace("\r\n", "\n"))
+                saved++
+            }
+        }
+        saved
     }
 
-    fun clearAll(): Int {
+    fun deleteNote(title: String): Boolean = synchronized(lock) {
+        val file = getFile(title) ?: return@synchronized false
+        if (file.exists()) file.delete() else false
+    }
+
+    fun clearAll(): Int = synchronized(lock) {
+        clearAllUnlocked()
+    }
+
+    private fun clearAllUnlocked(): Int {
         var deleted = 0
         (dir.listFiles() ?: emptyArray()).forEach { file ->
-            if (file.isFile && file.extension.equals("txt", ignoreCase = true) && file.delete()) {
+            if (file.isFile && (file.extension.equals("txt", ignoreCase = true) || file.name.endsWith(".tmp")) && file.delete()) {
                 deleted++
             }
         }
         return deleted
     }
+
+    fun buildManifestJson(chunkSize: Int, sorted: Boolean): String = synchronized(lock) {
+        val notes = listNotes(chunkSize = chunkSize, sorted = sorted)
+        val versionInput = notes.joinToString("\n") { "${it.title}\u0000${it.hash}\u0000${it.partCount}" }
+        val version = shortHash(versionInput)
+        val arr = JSONArray()
+        notes.forEach { n ->
+            arr.put(
+                JSONObject()
+                    .put("title", n.title)
+                    .put("hash", n.hash)
+                    .put("size", n.charCount)
+                    .put("parts", n.partCount)
+            )
+        }
+        JSONObject()
+            .put("version", version)
+            .put("chunk_size", chunkSize)
+            .put("count", notes.size)
+            .put("files", arr)
+            .toString()
+    }
+}
+
+class NoteRepository(private val context: Context) {
+    private val store = NoteStore(context.filesDir)
+
+    fun sanitizeTitle(raw: String): String = store.sanitizeTitle(raw)
+
+    fun listTitles(sorted: Boolean = true): List<String> = store.listTitles(sorted)
+
+    fun listNotes(chunkSize: Int, sorted: Boolean = true): List<NoteMeta> = store.listNotes(chunkSize, sorted)
+
+    fun getFile(title: String): File? = store.getFile(title)
+
+    fun readNote(title: String): NoteData? = store.readNote(title)
+
+    fun saveNote(oldTitle: String?, rawTitle: String, content: String): Result<String> =
+        store.saveNote(oldTitle, rawTitle, content)
+
+    fun deleteNote(title: String): Boolean = store.deleteNote(title)
+
+    fun clearAll(): Int = store.clearAll()
+
+    fun buildManifestJson(chunkSize: Int, sorted: Boolean): String =
+        store.buildManifestJson(chunkSize, sorted)
 
     fun exportJson(output: OutputStream, sorted: Boolean = true): Int {
         val titles = listTitles(sorted = sorted)
@@ -231,7 +328,7 @@ class NoteRepository(private val context: Context) {
                     }
                     isJson(lowerName, mime, bytes) -> {
                         lastFormat = "JSON"
-                        val (items, bad) = parseJson(bytes.toString(Charsets.UTF_8))
+                        val (items, bad) = parseJson(decodeUtf8(bytes))
                         skipped += bad
                         items.forEach { collected[it.title] = it.content }
                     }
@@ -251,14 +348,15 @@ class NoteRepository(private val context: Context) {
                 throw IllegalArgumentException("В выбранных файлах не найдено вкладок")
             }
 
-            if (mode == ImportMode.REPLACE) {
-                clearAll()
-            }
-
-            var saved = 0
-            collected.forEach { (title, content) ->
-                val res = saveNote(oldTitle = null, rawTitle = title, content = content)
-                if (res.isSuccess) saved++ else skipped++
+            val saved = if (mode == ImportMode.REPLACE) {
+                store.replaceAll(collected)
+            } else {
+                var count = 0
+                collected.forEach { (title, content) ->
+                    val res = store.saveNote(oldTitle = null, rawTitle = title, content = content)
+                    if (res.isSuccess) count++ else skipped++
+                }
+                count
             }
 
             ImportResult(importedCount = saved, skippedCount = skipped, format = lastFormat)
@@ -351,7 +449,6 @@ class NoteRepository(private val context: Context) {
                 }
                 root.has("title") || root.has("name") -> addFromObject(root)
                 else -> {
-                    // Поддержка простого словаря {"Заголовок": "Текст", ...}
                     val keys = root.keys()
                     while (keys.hasNext()) {
                         val key = keys.next()

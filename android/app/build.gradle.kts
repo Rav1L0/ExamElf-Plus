@@ -12,8 +12,8 @@ android {
         applicationId = "local.examelf.syncplus"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -72,4 +72,7 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
 
     implementation("org.nanohttpd:nanohttpd:2.3.1")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.ServerSocket
 
 data class ServerState(
     val onlineRunning: Boolean = false,
@@ -38,6 +39,14 @@ object ServerStateHolder {
     }
 }
 
+private class ReusableServerSocketFactory : NanoHTTPD.ServerSocketFactory {
+    override fun create(): ServerSocket {
+        return ServerSocket().apply {
+            reuseAddress = true
+        }
+    }
+}
+
 class OnlineExamElfServer(
     port: Int,
     private val repo: NoteRepository,
@@ -45,55 +54,82 @@ class OnlineExamElfServer(
     private val onRequest: (String) -> Unit,
 ) : NanoHTTPD(port) {
 
+    init {
+        serverSocketFactory = ReusableServerSocketFactory()
+    }
+
     override fun serve(session: IHTTPSession): Response {
-        val uri = session.uri ?: "/"
+        val rawUri = session.uri ?: "/"
+        val uri = rawUri.trimEnd('/').ifEmpty { "/" }
         val params = session.parameters ?: emptyMap()
 
-        return when (uri) {
-            "/files" -> {
-                val titles = repo.listTitles(sorted = settings.sortEnabled)
-                val arr = JSONArray()
-                titles.forEach { arr.put(it) }
-                onRequest("GET /files (${titles.size} шт.)")
-                jsonResponse(Response.Status.OK, arr.toString())
-            }
-
-            "/file/part" -> {
-                val name = params["name"]?.firstOrNull()
-                val part = params["part"]?.firstOrNull()?.toIntOrNull()
-                if (name.isNullOrEmpty() || part == null || part <= 0) {
-                    onRequest("GET /file/part → 400")
-                    return jsonError(Response.Status.BAD_REQUEST, "Missing or invalid parameters")
+        return runCatching {
+            when (uri) {
+                "/health" -> {
+                    val body = JSONObject().put("ok", true).put("version", BuildConfig.VERSION_NAME).toString()
+                    jsonResponse(Response.Status.OK, body)
                 }
 
-                val note = repo.readNote(name)
-                if (note == null) {
-                    onRequest("GET /file/part?name=$name → 404")
-                    return jsonError(Response.Status.NOT_FOUND, "File not found")
+                "/manifest" -> {
+                    val json = repo.buildManifestJson(
+                        chunkSize = settings.chunkSize,
+                        sorted = settings.sortEnabled,
+                    )
+                    val count = runCatching { JSONObject(json).optInt("count", 0) }.getOrDefault(0)
+                    onRequest("GET /manifest ($count шт.)")
+                    jsonResponse(Response.Status.OK, json)
                 }
 
-                val chunkSize = settings.chunkSize.coerceAtLeast(1)
-                val chunks = if (note.content.isEmpty()) listOf("") else note.content.chunked(chunkSize)
-                if (part > chunks.size) {
-                    onRequest("GET /file/part?name=$name&part=$part → 404")
-                    return jsonError(Response.Status.NOT_FOUND, "Part not found")
+                "/files" -> {
+                    val titles = repo.listTitles(sorted = settings.sortEnabled)
+                    val arr = JSONArray()
+                    titles.forEach { arr.put(it) }
+                    onRequest("GET /files (${titles.size} шт.)")
+                    jsonResponse(Response.Status.OK, arr.toString())
                 }
 
-                val payload = JSONObject()
-                    .put("title", note.title)
-                    .put("current_part", part)
-                    .put("total_parts", chunks.size)
-                    .put("content", chunks[part - 1])
-                    .toString()
+                "/file/part" -> {
+                    val name = params["name"]?.firstOrNull()
+                    val part = params["part"]?.firstOrNull()?.toIntOrNull()
+                    if (name.isNullOrEmpty() || part == null || part <= 0) {
+                        onRequest("GET /file/part → 400")
+                        return jsonError(Response.Status.BAD_REQUEST, "Missing or invalid parameters")
+                    }
 
-                onRequest("GET /file/part: «${note.title}» [$part/${chunks.size}]")
-                jsonResponse(Response.Status.OK, payload)
-            }
+                    val note = repo.readNote(name)
+                    if (note == null) {
+                        onRequest("GET /file/part?name=$name → 404")
+                        return jsonError(Response.Status.NOT_FOUND, "File not found")
+                    }
 
-            else -> {
-                onRequest("GET $uri → 404")
-                jsonError(Response.Status.NOT_FOUND, "Endpoint not found")
+                    val chunkSize = settings.chunkSize.coerceAtLeast(1)
+                    val chunks = if (note.content.isEmpty()) listOf("") else note.content.chunked(chunkSize)
+                    if (part > chunks.size) {
+                        onRequest("GET /file/part?name=$name&part=$part → 404")
+                        return jsonError(Response.Status.NOT_FOUND, "Part not found")
+                    }
+
+                    val hash = shortHash("${note.title}\u0000${note.content}")
+                    val payload = JSONObject()
+                        .put("title", note.title)
+                        .put("hash", hash)
+                        .put("current_part", part)
+                        .put("total_parts", chunks.size)
+                        .put("content", chunks[part - 1])
+                        .toString()
+
+                    onRequest("GET /file/part: «${note.title}» [$part/${chunks.size}]")
+                    jsonResponse(Response.Status.OK, payload)
+                }
+
+                else -> {
+                    onRequest("GET $uri → 404")
+                    jsonError(Response.Status.NOT_FOUND, "Endpoint not found")
+                }
             }
+        }.getOrElse { err ->
+            onRequest("ERR $uri: ${err.message}")
+            jsonError(Response.Status.INTERNAL_ERROR, err.message ?: "Internal server error")
         }
     }
 }
@@ -105,24 +141,39 @@ class OfflineExamElfServer(
     private val onRequest: (String) -> Unit,
 ) : NanoHTTPD(port) {
 
+    init {
+        serverSocketFactory = ReusableServerSocketFactory()
+    }
+
     override fun serve(session: IHTTPSession): Response {
-        val note = repo.readNote(title)
-        return if (note != null) {
-            val payload = JSONObject()
-                .put("title", note.title)
-                .put("content", note.content)
-                .toString()
-            onRequest("Выгрузка (8080): «${note.title}» (${note.content.length} симв.)")
-            jsonResponse(Response.Status.OK, payload)
-        } else {
-            onRequest("Выгрузка (8080): «$title» → 404")
-            jsonError(Response.Status.NOT_FOUND, "File not found")
+        return runCatching {
+            val note = repo.readNote(title)
+            if (note != null) {
+                val payload = JSONObject()
+                    .put("title", note.title)
+                    .put("hash", shortHash("${note.title}\u0000${note.content}"))
+                    .put("content", note.content)
+                    .toString()
+                onRequest("Выгрузка (8080): «${note.title}» (${note.content.length} симв.)")
+                jsonResponse(Response.Status.OK, payload)
+            } else {
+                onRequest("Выгрузка (8080): «$title» → 404")
+                jsonError(Response.Status.NOT_FOUND, "File not found")
+            }
+        }.getOrElse { err ->
+            onRequest("ERR 8080: ${err.message}")
+            jsonError(Response.Status.INTERNAL_ERROR, err.message ?: "Internal server error")
         }
     }
 }
 
 private fun jsonResponse(status: NanoHTTPD.Response.Status, json: String): NanoHTTPD.Response {
-    return NanoHTTPD.newFixedLengthResponse(status, "application/json", json)
+    val res = NanoHTTPD.newFixedLengthResponse(status, "application/json; charset=utf-8", json)
+    res.addHeader("Cache-Control", "no-store, no-cache, must-revalidate")
+    res.addHeader("Pragma", "no-cache")
+    res.addHeader("Expires", "0")
+    res.addHeader("Connection", "close")
+    return res
 }
 
 private fun jsonError(status: NanoHTTPD.Response.Status, message: String): NanoHTTPD.Response {
@@ -187,10 +238,12 @@ class ExamElfServerService : Service() {
     }
 
     private fun startOnline() {
-        if (onlineServer != null) {
+        if (onlineServer?.isAlive == true) {
             publishState()
+            updateNotificationOrStop()
             return
         }
+        stopOnline()
         runCatching {
             val server = OnlineExamElfServer(
                 port = ONLINE_PORT,
@@ -200,7 +253,7 @@ class ExamElfServerService : Service() {
                     ServerStateHolder.update { it.copy(lastRequest = msg, lastError = null) }
                 },
             )
-            server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
+            server.start(SOCKET_TIMEOUT_MS, false)
             onlineServer = server
             ServerStateHolder.update { it.copy(lastError = null) }
         }.onFailure { err ->
@@ -236,7 +289,7 @@ class ExamElfServerService : Service() {
                     ServerStateHolder.update { it.copy(lastRequest = msg, lastError = null) }
                 },
             )
-            server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
+            server.start(SOCKET_TIMEOUT_MS, false)
             offlineServer = server
             activeOfflineTitle = title
             ServerStateHolder.update { it.copy(lastError = null) }
@@ -270,8 +323,8 @@ class ExamElfServerService : Service() {
     private fun publishState() {
         ServerStateHolder.update {
             it.copy(
-                onlineRunning = onlineServer != null,
-                offlineRunning = offlineServer != null,
+                onlineRunning = onlineServer?.isAlive == true,
+                offlineRunning = offlineServer?.isAlive == true,
                 offlineTitle = activeOfflineTitle,
                 onlinePort = ONLINE_PORT,
                 offlinePort = OFFLINE_PORT,
@@ -357,6 +410,7 @@ class ExamElfServerService : Service() {
     companion object {
         const val ONLINE_PORT = 8081
         const val OFFLINE_PORT = 8080
+        private const val SOCKET_TIMEOUT_MS = 15_000
 
         private const val CHANNEL_ID = "examelf_sync_plus_server"
         private const val NOTIFICATION_ID = 1001
