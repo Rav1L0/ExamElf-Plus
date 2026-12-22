@@ -38,11 +38,12 @@
 > Для работы `app-side` (онлайн-запросы к `127.0.0.1:8081`) требуется **Zepp** с включённым **Developer Mode** (в Zepp Life / Mi Fitness `app-side` не работает).
 
 1. В **Zepp**: `Профиль → [часы] → Настройки разработчика → Сканировать QR`.
-2. Отсканируйте этот QR-код (ссылка `zpkd1://github.com/Rav1L0/ExamElf-Plus/releases/download/v1.0.0/ExamElfPlus-watch-v1.0.0.zpk`):
+2. Отсканируйте этот QR-код (прямая HTTPS-ссылка через GitHub Pages, без редиректа):
+   `zpkd1://rav1l0.github.io/ExamElf-Plus/ExamElfPlus-watch-v1.0.0.zpk`
 
 ![QR-код для установки ExamElf+ v1.0.0](docs/qr-v1.0.0.png)
 
-> **Примечание:** Zepp требует HTTPS (обычный HTTP не принимает). Если ваша версия Zepp не проходит по 302-редиректу GitHub, скачайте `.zpk` из Releases и раздайте его с любой прямой HTTPS-ссылки (заменив `https://` на `zpkd1://` в QR-коде).
+> **Примечание:** Zepp требует прямую HTTPS-ссылку (`200 OK` без редиректов) — поэтому `.zpk` дополнительно раздаётся через GitHub Pages.
 
 ## Формат пакета для массового импорта
 
