@@ -15,6 +15,7 @@ watch/dist/
 watch/node_modules/
 *.zab
 *.zpk
+!docs/*.zpk
 
 # Local release staging (upload to GitHub Releases instead of git)
 release/
